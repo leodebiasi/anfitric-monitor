@@ -1,0 +1,71 @@
+# Monitor de disponibilidade visto de FORA do servidor.
+# O watchdog que roda no VPS não avisa quando o próprio VPS cai; este avisa.
+# Endereços e destino do aviso ficam em secrets (MONITOR_URLS, NTFY_URL): nada aqui identifica
+# quem é vigiado, e o log nunca imprime URL nem resposta.
+name: monitor
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+jobs:
+  checar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Estado da rodada anterior
+        uses: actions/cache/restore@v4
+        with:
+          path: estado
+          key: estado-${{ github.run_id }}
+          restore-keys: estado-
+      - name: Checar
+        env:
+          URLS: ${{ secrets.MONITOR_URLS }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+        run: |
+          set -u
+          mkdir -p estado
+          agora=$(date +%s)
+          avisar() {
+            curl -fsS -m 15 -H "Title: $1" -H "Priority: $3" -H "Tags: rotating_light" \
+              -d "$2" "$NTFY_URL" >/dev/null 2>&1 || echo "aviso não saiu"
+          }
+          i=0
+          for u in $URLS; do
+            i=$((i+1))
+            code=000
+            # Uma falha só conta depois de confirmada 60s depois: soluço de rede não acorda ninguém.
+            for t in 1 2; do
+              code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$u" || true)
+              [ "$code" = "200" ] && break
+              [ "$t" = "1" ] && sleep 60
+            done
+            nome=$(echo "$u" | sed -E 's#https?://([^./]+).*#\1#')
+            marca="estado/$i"
+            if [ "$code" = "200" ]; then
+              echo "#$i ok"
+              if [ -f "$marca" ]; then
+                desde=$(cat "$marca"); rm -f "$marca" "$marca.aviso"
+                avisar "Voltou: $nome" "Responde de novo (fora por ~$(( (agora - desde) / 60 )) min)." 3
+              fi
+            else
+              echo "#$i FALHOU (http $code)"
+              [ -f "$marca" ] || echo "$agora" > "$marca"
+              ult=$(cat "$marca.aviso" 2>/dev/null || echo 0)
+              # Primeiro aviso na hora; depois, um a cada 30 min enquanto continuar fora.
+              if [ $((agora - ult)) -ge 1740 ]; then
+                echo "$agora" > "$marca.aviso"
+                avisar "FORA DO AR: $nome" "Não responde visto de fora (http $code). Se tudo caiu junto, é o VPS." 5
+              fi
+            fi
+          done
+      - name: Guardar estado
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: estado
+          key: estado-${{ github.run_id }}
